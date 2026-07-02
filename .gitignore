@@ -1,0 +1,17 @@
+# Compiled binaries / build output
+/server
+*.exe
+*.out
+
+# Go test/coverage artifacts
+*.test
+coverage.out
+
+# Local environment overrides
+.env
+.env.local
+
+# Editor / tooling state
+.idea/
+.vscode/
+.DS_Store
