@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/acai-travel/tech-challenge/internal/chat/model"
+	"github.com/acai-travel/tech-challenge/internal/weather"
 	"github.com/openai/openai-go/v2"
 	"github.com/openai/openai-go/v2/option"
 )
@@ -36,7 +37,7 @@ func New(opts ...option.RequestOption) *Assistant {
 func defaultTools() *Registry {
 	return NewRegistry(
 		dateTool{},
-		weatherTool{},
+		newWeatherTool(weather.NewOpenMeteo()),
 		newHolidaysTool(),
 	)
 }
