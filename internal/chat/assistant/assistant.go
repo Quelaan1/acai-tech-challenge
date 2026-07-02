@@ -5,21 +5,40 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"os"
 	"strings"
-	"time"
 
 	"github.com/acai-travel/tech-challenge/internal/chat/model"
-	ics "github.com/arran4/golang-ical"
 	"github.com/openai/openai-go/v2"
+	"github.com/openai/openai-go/v2/option"
 )
 
+// maxToolCalls bounds how many tool-call round trips a single reply may make
+// before we give up, guarding against a model that loops indefinitely.
+const maxToolCalls = 15
+
 type Assistant struct {
-	cli openai.Client
+	cli   openai.Client
+	tools *Registry
 }
 
-func New() *Assistant {
-	return &Assistant{cli: openai.NewClient()}
+// New builds an Assistant backed by OpenAI. Extra request options (base URL,
+// API key, HTTP client, ...) are forwarded to the OpenAI client; this is mainly
+// useful for pointing tests at a fake OpenAI server.
+func New(opts ...option.RequestOption) *Assistant {
+	return &Assistant{
+		cli:   openai.NewClient(opts...),
+		tools: defaultTools(),
+	}
+}
+
+// defaultTools returns the tools available to the assistant. Register a new
+// tool here to give the assistant a new capability.
+func defaultTools() *Registry {
+	return NewRegistry(
+		dateTool{},
+		weatherTool{},
+		newHolidaysTool(),
+	)
 }
 
 func (a *Assistant) Title(ctx context.Context, conv *model.Conversation) (string, error) {
@@ -80,50 +99,13 @@ func (a *Assistant) Reply(ctx context.Context, conv *model.Conversation) (string
 		}
 	}
 
-	for i := 0; i < 15; i++ {
+	tools := a.tools.Definitions()
+
+	for i := 0; i < maxToolCalls; i++ {
 		resp, err := a.cli.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 			Model:    openai.ChatModelGPT4_1,
 			Messages: msgs,
-			Tools: []openai.ChatCompletionToolUnionParam{
-				openai.ChatCompletionFunctionTool(openai.FunctionDefinitionParam{
-					Name:        "get_weather",
-					Description: openai.String("Get weather at the given location"),
-					Parameters: openai.FunctionParameters{
-						"type": "object",
-						"properties": map[string]any{
-							"location": map[string]string{
-								"type": "string",
-							},
-						},
-						"required": []string{"location"},
-					},
-				}),
-				openai.ChatCompletionFunctionTool(openai.FunctionDefinitionParam{
-					Name:        "get_today_date",
-					Description: openai.String("Get today's date and time in RFC3339 format"),
-				}),
-				openai.ChatCompletionFunctionTool(openai.FunctionDefinitionParam{
-					Name:        "get_holidays",
-					Description: openai.String("Gets local bank and public holidays. Each line is a single holiday in the format 'YYYY-MM-DD: Holiday Name'."),
-					Parameters: openai.FunctionParameters{
-						"type": "object",
-						"properties": map[string]any{
-							"before_date": map[string]string{
-								"type":        "string",
-								"description": "Optional date in RFC3339 format to get holidays before this date. If not provided, all holidays will be returned.",
-							},
-							"after_date": map[string]string{
-								"type":        "string",
-								"description": "Optional date in RFC3339 format to get holidays after this date. If not provided, all holidays will be returned.",
-							},
-							"max_count": map[string]string{
-								"type":        "integer",
-								"description": "Optional maximum number of holidays to return. If not provided, all holidays will be returned.",
-							},
-						},
-					},
-				}),
-			},
+			Tools:    tools,
 		})
 
 		if err != nil {
@@ -134,72 +116,27 @@ func (a *Assistant) Reply(ctx context.Context, conv *model.Conversation) (string
 			return "", errors.New("no choices returned by OpenAI")
 		}
 
-		if message := resp.Choices[0].Message; len(message.ToolCalls) > 0 {
-			msgs = append(msgs, message.ToParam())
-
-			for _, call := range message.ToolCalls {
-				slog.InfoContext(ctx, "Tool call received", "name", call.Function.Name, "args", call.Function.Arguments)
-
-				switch call.Function.Name {
-				case "get_weather":
-					msgs = append(msgs, openai.ToolMessage("weather is fine", call.ID))
-				case "get_today_date":
-					msgs = append(msgs, openai.ToolMessage(time.Now().Format(time.RFC3339), call.ID))
-				case "get_holidays":
-					link := "https://www.officeholidays.com/ics/spain/catalonia"
-					if v := os.Getenv("HOLIDAY_CALENDAR_LINK"); v != "" {
-						link = v
-					}
-
-					events, err := LoadCalendar(ctx, link)
-					if err != nil {
-						msgs = append(msgs, openai.ToolMessage("failed to load holiday events", call.ID))
-						break
-					}
-
-					var payload struct {
-						BeforeDate time.Time `json:"before_date,omitempty"`
-						AfterDate  time.Time `json:"after_date,omitempty"`
-						MaxCount   int       `json:"max_count,omitempty"`
-					}
-
-					if err := json.Unmarshal([]byte(call.Function.Arguments), &payload); err != nil {
-						msgs = append(msgs, openai.ToolMessage("failed to parse tool call arguments: "+err.Error(), call.ID))
-						break
-					}
-
-					var holidays []string
-					for _, event := range events {
-						date, err := event.GetAllDayStartAt()
-						if err != nil {
-							continue
-						}
-
-						if payload.MaxCount > 0 && len(holidays) >= payload.MaxCount {
-							break
-						}
-
-						if !payload.BeforeDate.IsZero() && date.After(payload.BeforeDate) {
-							continue
-						}
-
-						if !payload.AfterDate.IsZero() && date.Before(payload.AfterDate) {
-							continue
-						}
-
-						holidays = append(holidays, date.Format(time.DateOnly)+": "+event.GetProperty(ics.ComponentPropertySummary).Value)
-					}
-
-					msgs = append(msgs, openai.ToolMessage(strings.Join(holidays, "\n"), call.ID))
-				default:
-					return "", errors.New("unknown tool call: " + call.Function.Name)
-				}
-			}
-
-			continue
+		msg := resp.Choices[0].Message
+		if len(msg.ToolCalls) == 0 {
+			return msg.Content, nil
 		}
 
-		return resp.Choices[0].Message.Content, nil
+		// Record the assistant's tool-call message, then answer every call it
+		// made by dispatching to the registered tool implementation.
+		msgs = append(msgs, msg.ToParam())
+		for _, call := range msg.ToolCalls {
+			slog.InfoContext(ctx, "Tool call received", "name", call.Function.Name, "args", call.Function.Arguments)
+
+			result, err := a.tools.Dispatch(ctx, call.Function.Name, json.RawMessage(call.Function.Arguments))
+			if err != nil {
+				// Surface the failure to the model as the tool result so it can
+				// recover gracefully rather than aborting the whole reply.
+				slog.ErrorContext(ctx, "Tool call failed", "name", call.Function.Name, "error", err)
+				result = "tool error: " + err.Error()
+			}
+
+			msgs = append(msgs, openai.ToolMessage(result, call.ID))
+		}
 	}
 
 	return "", errors.New("too many tool calls, unable to generate reply")
