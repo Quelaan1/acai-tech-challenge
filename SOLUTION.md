@@ -151,6 +151,23 @@ key (they use `httptest` fakes): everything in `internal/weather`,
 the `internal/chat` server tests need MongoDB, matching the repo's existing
 convention.
 
+## Robustness
+
+After implementing the tasks I reviewed the whole diff for correctness. That
+surfaced a subtle interaction worth calling out: parallelising `Title`/`Reply`
+(task 1) moved `Reply` off the request goroutine, so a panic inside a tool (e.g.
+the pre-existing `get_holidays` nil-`SUMMARY` dereference) would escape
+`httpx.Recovery()` and crash the process. The final commit hardens this:
+
+- `get_holidays` guards the optional `SUMMARY` property.
+- `StartConversation` runs the assistant through a `safeAssist` helper that
+  recovers panics into errors.
+- `Recovery` is now the innermost middleware and the metrics/tracing middleware
+  record in a `defer`, so a panicking request is still counted as a `5xx` and
+  its span is marked `Error`.
+
+Each of these has a regression test.
+
 ## Notes & decisions
 
 - **No new heavyweight dependencies** beyond what the tasks require: the weather
