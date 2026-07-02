@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,11 +12,23 @@ import (
 	"github.com/acai-travel/tech-challenge/internal/httpx"
 	"github.com/acai-travel/tech-challenge/internal/mongox"
 	"github.com/acai-travel/tech-challenge/internal/pb"
+	"github.com/acai-travel/tech-challenge/internal/telemetry"
 	"github.com/gorilla/mux"
 	"github.com/twitchtv/twirp"
+	"go.opentelemetry.io/otel"
 )
 
+// instrumentationScope names the meter and tracer used by the HTTP middleware.
+const instrumentationScope = "github.com/acai-travel/tech-challenge"
+
 func main() {
+	// Configure OpenTelemetry (Prometheus metrics + stdout tracing).
+	tel, err := telemetry.Setup()
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+
 	mongo := mongox.MustConnect()
 
 	repo := model.New(mongo)
@@ -25,10 +38,21 @@ func main() {
 
 	// Configure handler
 	handler := mux.NewRouter()
+
+	metrics, err := httpx.Metrics(otel.Meter(instrumentationScope))
+	if err != nil {
+		panic(err)
+	}
+
 	handler.Use(
 		httpx.Logger(),
 		httpx.Recovery(),
+		metrics,
+		httpx.Tracing(otel.Tracer(instrumentationScope)),
 	)
+
+	// Expose collected metrics for scraping.
+	handler.Handle("/metrics", tel.MetricsHandler)
 
 	handler.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "Hi, my name is Clippy!")

@@ -5,30 +5,20 @@ import (
 	"net/http"
 )
 
-type statusAwareResponseWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusAwareResponseWriter) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-
 func Logger() func(handler http.Handler) http.Handler {
 	return func(handler http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			saw := &statusAwareResponseWriter{ResponseWriter: w}
+			rec := newStatusRecorder(w)
 
 			defer func() {
-				if saw.status/100 == 5 {
-					slog.ErrorContext(r.Context(), "HTTP request failed", "http_method", r.Method, "http_path", r.URL.Path, "http_status", saw.status)
+				if rec.status/100 == 5 {
+					slog.ErrorContext(r.Context(), "HTTP request failed", "http_method", r.Method, "http_path", r.URL.Path, "http_status", rec.status)
 				} else {
-					slog.InfoContext(r.Context(), "HTTP request complete", "http_method", r.Method, "http_path", r.URL.Path, "http_status", saw.status)
+					slog.InfoContext(r.Context(), "HTTP request complete", "http_method", r.Method, "http_path", r.URL.Path, "http_status", rec.status)
 				}
 			}()
 
-			handler.ServeHTTP(saw, r)
+			handler.ServeHTTP(rec, r)
 		})
 	}
 }
