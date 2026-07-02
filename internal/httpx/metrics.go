@@ -56,19 +56,23 @@ func Metrics(meter metric.Meter) (mux.MiddlewareFunc, error) {
 			start := time.Now()
 			rec := newStatusRecorder(w)
 
+			// Record in a defer so the measurement is still captured if a
+			// downstream handler panics and unwinds through this middleware.
+			defer func() {
+				attrs := metric.WithAttributes(
+					attribute.String("http.request.method", r.Method),
+					attribute.String("http.route", routeTemplate(r)),
+					attribute.Int("http.response.status_code", rec.status),
+				)
+
+				reqCount.Add(r.Context(), 1, attrs)
+				reqDuration.Record(r.Context(), time.Since(start).Seconds(), attrs)
+				if rec.status >= 500 {
+					errCount.Add(r.Context(), 1, attrs)
+				}
+			}()
+
 			next.ServeHTTP(rec, r)
-
-			attrs := metric.WithAttributes(
-				attribute.String("http.request.method", r.Method),
-				attribute.String("http.route", routeTemplate(r)),
-				attribute.Int("http.response.status_code", rec.status),
-			)
-
-			reqCount.Add(r.Context(), 1, attrs)
-			reqDuration.Record(r.Context(), time.Since(start).Seconds(), attrs)
-			if rec.status >= 500 {
-				errCount.Add(r.Context(), 1, attrs)
-			}
 		})
 	}, nil
 }

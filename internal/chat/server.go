@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -62,11 +63,11 @@ func (s *Server) StartConversation(ctx context.Context, req *pb.StartConversatio
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		title, titleErr = s.assist.Title(ctx, conversation)
+		title, titleErr = safeAssist(ctx, "title", conversation, s.assist.Title)
 	}()
 	go func() {
 		defer wg.Done()
-		reply, replyErr = s.assist.Reply(ctx, conversation)
+		reply, replyErr = safeAssist(ctx, "reply", conversation, s.assist.Reply)
 	}()
 	wg.Wait()
 
@@ -172,4 +173,24 @@ func (s *Server) DescribeConversation(ctx context.Context, req *pb.DescribeConve
 	}
 
 	return &pb.DescribeConversationResponse{Conversation: conversation.Proto()}, nil
+}
+
+// safeAssist invokes an assistant method, converting a panic into an error.
+// Because StartConversation runs Title and Reply on their own goroutines, a
+// panic there would otherwise be unrecoverable (the HTTP recovery middleware
+// only guards the request goroutine) and would crash the whole process.
+func safeAssist(
+	ctx context.Context,
+	name string,
+	conv *model.Conversation,
+	fn func(context.Context, *model.Conversation) (string, error),
+) (result string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(ctx, "assistant call panicked", "call", name, "panic", r)
+			err = fmt.Errorf("%s generation panicked: %v", name, r)
+		}
+	}()
+
+	return fn(ctx, conv)
 }

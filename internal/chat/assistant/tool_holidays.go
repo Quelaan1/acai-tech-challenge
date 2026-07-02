@@ -92,7 +92,15 @@ func (t *holidaysTool) Call(ctx context.Context, args json.RawMessage) (string, 
 			continue
 		}
 
-		holidays = append(holidays, date.Format(time.DateOnly)+": "+event.GetProperty(ics.ComponentPropertySummary).Value)
+		// SUMMARY is optional per RFC 5545, so GetProperty may return nil; skip
+		// nameless events rather than dereferencing a nil pointer (which would
+		// panic).
+		summary := event.GetProperty(ics.ComponentPropertySummary)
+		if summary == nil {
+			continue
+		}
+
+		holidays = append(holidays, date.Format(time.DateOnly)+": "+summary.Value)
 	}
 
 	return strings.Join(holidays, "\n"), nil

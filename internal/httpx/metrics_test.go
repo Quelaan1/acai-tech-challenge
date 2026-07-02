@@ -63,6 +63,45 @@ func TestMetrics(t *testing.T) {
 	}
 }
 
+// TestMetrics_PanickingRequest verifies that a request whose handler panics is
+// still counted (as a 5xx) when Recovery is placed innermost — the production
+// middleware ordering.
+func TestMetrics_PanickingRequest(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+
+	mw, err := Metrics(provider.Meter("test"))
+	if err != nil {
+		t.Fatalf("Metrics() error: %v", err)
+	}
+
+	router := mux.NewRouter()
+	// Metrics outside, Recovery innermost — the same order as cmd/server/main.go.
+	router.Use(mw, Recovery())
+	router.HandleFunc("/panic", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panic", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+
+	reqTotal, byRoute := sumCounter(t, rm, "http.server.requests")
+	if reqTotal != 1 || byRoute["/panic"] != 1 {
+		t.Errorf("requests = %d (routes %v), want 1 for /panic", reqTotal, byRoute)
+	}
+	if errTotal, _ := sumCounter(t, rm, "http.server.errors"); errTotal != 1 {
+		t.Errorf("errors = %d, want 1 (a panic must be counted as a 5xx)", errTotal)
+	}
+}
+
 // sumCounter returns the grand total of an Int64 counter and its totals broken
 // down by the http.route attribute.
 func sumCounter(t *testing.T, rm metricdata.ResourceMetrics, name string) (int64, map[string]int64) {

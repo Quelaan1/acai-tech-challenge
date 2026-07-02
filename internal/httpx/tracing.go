@@ -33,12 +33,18 @@ func Tracing(tracer trace.Tracer) mux.MiddlewareFunc {
 			defer span.End()
 
 			rec := newStatusRecorder(w)
-			next.ServeHTTP(rec, r.WithContext(ctx))
 
-			span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
-			if rec.status >= 500 {
-				span.SetStatus(codes.Error, http.StatusText(rec.status))
-			}
+			// Set the status in a defer so a panicking request (converted to a
+			// 500 downstream) is still recorded as an error rather than looking
+			// successful. The defers run LIFO, so this executes before End().
+			defer func() {
+				span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
+				if rec.status >= 500 {
+					span.SetStatus(codes.Error, http.StatusText(rec.status))
+				}
+			}()
+
+			next.ServeHTTP(rec, r.WithContext(ctx))
 		})
 	}
 }

@@ -44,11 +44,16 @@ func main() {
 		panic(err)
 	}
 
+	// Order matters: middleware listed first is outermost. Recovery is placed
+	// innermost (closest to the handler) so a handler panic is converted to a
+	// 500 response before it unwinds through the metrics and tracing layers —
+	// otherwise those layers would miss the request entirely. Logger stays
+	// outermost so every request, including recovered panics, is logged.
 	handler.Use(
 		httpx.Logger(),
-		httpx.Recovery(),
 		metrics,
 		httpx.Tracing(otel.Tracer(instrumentationScope)),
+		httpx.Recovery(),
 	)
 
 	// Expose collected metrics for scraping.

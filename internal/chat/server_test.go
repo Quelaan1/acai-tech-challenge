@@ -18,19 +18,26 @@ import (
 // canned title/reply values (or errors) and counts calls. Counters are atomic
 // because StartConversation invokes Title and Reply concurrently.
 type fakeAssistant struct {
-	title, reply       string
-	titleErr, replyErr error
-	titleCalls         atomic.Int32
-	replyCalls         atomic.Int32
+	title, reply           string
+	titleErr, replyErr     error
+	titlePanic, replyPanic bool
+	titleCalls             atomic.Int32
+	replyCalls             atomic.Int32
 }
 
 func (f *fakeAssistant) Title(context.Context, *model.Conversation) (string, error) {
 	f.titleCalls.Add(1)
+	if f.titlePanic {
+		panic("title boom")
+	}
 	return f.title, f.titleErr
 }
 
 func (f *fakeAssistant) Reply(context.Context, *model.Conversation) (string, error) {
 	f.replyCalls.Add(1)
+	if f.replyPanic {
+		panic("reply boom")
+	}
 	return f.reply, f.replyErr
 }
 
@@ -163,6 +170,19 @@ func TestServer_StartConversation(t *testing.T) {
 
 	t.Run("reply failure aborts the request", func(t *testing.T) {
 		assist := &fakeAssistant{title: "Some title", replyErr: errors.New("reply model unavailable")}
+		srv := NewServer(repo, assist)
+
+		_, err := srv.StartConversation(ctx, &pb.StartConversationRequest{Message: "hello"})
+		if te, ok := err.(twirp.Error); !ok || te.Code() != twirp.Internal {
+			t.Fatalf("expected twirp.Internal error, got %v", err)
+		}
+	})
+
+	// This one does not touch MongoDB: a panicking Reply aborts before the
+	// conversation is persisted. It guards against a panic on the Title/Reply
+	// goroutine crashing the whole process.
+	t.Run("reply panic is contained and returns an internal error", func(t *testing.T) {
+		assist := &fakeAssistant{title: "Some title", replyPanic: true}
 		srv := NewServer(repo, assist)
 
 		_, err := srv.StartConversation(ctx, &pb.StartConversationRequest{Message: "hello"})
