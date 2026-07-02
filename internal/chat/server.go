@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/acai-travel/tech-challenge/internal/chat/model"
@@ -29,36 +30,54 @@ func NewServer(repo *model.Repository, assist Assistant) *Server {
 }
 
 func (s *Server) StartConversation(ctx context.Context, req *pb.StartConversationRequest) (*pb.StartConversationResponse, error) {
-	conversation := &model.Conversation{
-		ID:        primitive.NewObjectID(),
-		Title:     "Untitled conversation",
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
-		Messages: []*model.Message{{
-			ID:        primitive.NewObjectID(),
-			Role:      model.RoleUser,
-			Content:   req.GetMessage(),
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}},
-	}
-
 	if strings.TrimSpace(req.GetMessage()) == "" {
 		return nil, twirp.RequiredArgumentError("message")
 	}
 
-	// choose a title
-	title, err := s.assist.Title(ctx, conversation)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to generate conversation title", "error", err)
-	} else {
-		conversation.Title = title
+	now := time.Now()
+	conversation := &model.Conversation{
+		ID:        primitive.NewObjectID(),
+		Title:     "Untitled conversation",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Messages: []*model.Message{{
+			ID:        primitive.NewObjectID(),
+			Role:      model.RoleUser,
+			Content:   req.GetMessage(),
+			CreatedAt: now,
+			UpdatedAt: now,
+		}},
 	}
 
-	// generate a reply
-	reply, err := s.assist.Reply(ctx, conversation)
-	if err != nil {
-		return nil, err
+	// Title and Reply both depend only on the initial user message and issue
+	// independent OpenAI calls, so run them concurrently to cut the request
+	// latency roughly in half. They only read the conversation, so sharing it
+	// across the two goroutines is safe.
+	var (
+		title, reply       string
+		titleErr, replyErr error
+		wg                 sync.WaitGroup
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		title, titleErr = s.assist.Title(ctx, conversation)
+	}()
+	go func() {
+		defer wg.Done()
+		reply, replyErr = s.assist.Reply(ctx, conversation)
+	}()
+	wg.Wait()
+
+	// A failed reply is fatal; a failed title is not — fall back to the default.
+	if replyErr != nil {
+		return nil, twirp.InternalErrorWith(replyErr)
+	}
+	if titleErr != nil {
+		slog.ErrorContext(ctx, "Failed to generate conversation title", "error", titleErr)
+	} else {
+		conversation.Title = title
 	}
 
 	conversation.Messages = append(conversation.Messages, &model.Message{
@@ -70,7 +89,7 @@ func (s *Server) StartConversation(ctx context.Context, req *pb.StartConversatio
 	})
 
 	if err := s.repo.CreateConversation(ctx, conversation); err != nil {
-		return nil, err
+		return nil, twirp.InternalErrorWith(err)
 	}
 
 	return &pb.StartConversationResponse{

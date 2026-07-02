@@ -42,6 +42,13 @@ func defaultTools() *Registry {
 	)
 }
 
+// titlePrompt instructs the model to summarise the conversation topic rather
+// than answer the question.
+const titlePrompt = "You generate a short, descriptive title that summarizes the topic of a conversation. " +
+	"Summarize the user's request — do not answer it. " +
+	"Reply with the title only: a single line, at most 80 characters, with no surrounding quotes and no emojis. " +
+	`For example, for the message "What is the weather like in Barcelona?" a good title is "Weather in Barcelona".`
+
 func (a *Assistant) Title(ctx context.Context, conv *model.Conversation) (string, error) {
 	if len(conv.Messages) == 0 {
 		return "An empty conversation", nil
@@ -49,16 +56,30 @@ func (a *Assistant) Title(ctx context.Context, conv *model.Conversation) (string
 
 	slog.InfoContext(ctx, "Generating title for conversation", "conversation_id", conv.ID)
 
-	msgs := make([]openai.ChatCompletionMessageParamUnion, len(conv.Messages))
-
-	msgs[0] = openai.AssistantMessage("Generate a concise, descriptive title for the conversation based on the user message. The title should be a single line, no more than 80 characters, and should not include any special characters or emojis.")
-	for i, m := range conv.Messages {
-		msgs[i] = openai.UserMessage(m.Content)
+	// The instruction goes in a system message; the conversation messages follow
+	// with their real roles. (The previous implementation overwrote the
+	// instruction with the first user message, so the model just answered the
+	// question instead of summarising it.)
+	msgs := []openai.ChatCompletionMessageParamUnion{
+		openai.SystemMessage(titlePrompt),
+	}
+	for _, m := range conv.Messages {
+		switch m.Role {
+		case model.RoleUser:
+			msgs = append(msgs, openai.UserMessage(m.Content))
+		case model.RoleAssistant:
+			msgs = append(msgs, openai.AssistantMessage(m.Content))
+		}
 	}
 
+	// gpt-4o-mini is fast and cheap and more than capable of writing a title —
+	// far better suited than the previous o1 reasoning model, which is slow and
+	// expensive for this job.
 	resp, err := a.cli.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-		Model:    openai.ChatModelO1,
-		Messages: msgs,
+		Model:               openai.ChatModelGPT4oMini,
+		Messages:            msgs,
+		Temperature:         openai.Float(0.3),
+		MaxCompletionTokens: openai.Int(64),
 	})
 
 	if err != nil {
@@ -69,15 +90,23 @@ func (a *Assistant) Title(ctx context.Context, conv *model.Conversation) (string
 		return "", errors.New("empty response from OpenAI for title generation")
 	}
 
-	title := resp.Choices[0].Message.Content
-	title = strings.ReplaceAll(title, "\n", " ")
-	title = strings.Trim(title, " \t\r\n-\"'")
+	return sanitizeTitle(resp.Choices[0].Message.Content), nil
+}
 
-	if len(title) > 80 {
-		title = title[:80]
+// sanitizeTitle normalises a model-generated title into a single trimmed line of
+// at most 80 characters, stripping wrapping quotes/dashes the model sometimes
+// adds. Truncation is rune-aware so multi-byte characters are never split.
+func sanitizeTitle(title string) string {
+	title = strings.ReplaceAll(title, "\n", " ")
+	title = strings.TrimSpace(title)
+	title = strings.Trim(title, `-"'`)
+	title = strings.TrimSpace(title)
+
+	if runes := []rune(title); len(runes) > 80 {
+		title = strings.TrimSpace(string(runes[:80]))
 	}
 
-	return title, nil
+	return title
 }
 
 func (a *Assistant) Reply(ctx context.Context, conv *model.Conversation) (string, error) {
