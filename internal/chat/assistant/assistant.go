@@ -37,6 +37,7 @@ func New(opts ...option.RequestOption) *Assistant {
 func defaultTools() *Registry {
 	return NewRegistry(
 		dateTool{},
+		localTimeTool{},
 		newWeatherTool(weather.NewOpenMeteo()),
 		newHolidaysTool(),
 	)
