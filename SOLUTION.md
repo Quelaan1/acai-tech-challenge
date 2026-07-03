@@ -14,7 +14,7 @@ All five tasks are implemented, plus the bonuses:
 | 2 — Real weather | ✅ Open-Meteo (no API key) | ✅ multi-day forecast |
 | 3 — Refactor tools | ✅ `Tool` interface + registry | ✅ new `get_local_time` tool |
 | 4 — `StartConversation` test | ✅ | ✅ `Title` method test |
-| 5 — OpenTelemetry metrics | ✅ Prometheus `/metrics` | ✅ request tracing |
+| 5 — OpenTelemetry metrics | ✅ count / latency / errors (stdout exporter) | ✅ request tracing |
 
 ## Task 1 — Fix conversation title
 
@@ -107,9 +107,10 @@ sent as a **system** message and the user message is preserved.
 
 ## Task 5 — OpenTelemetry
 
-`internal/telemetry` sets up a Prometheus-backed `MeterProvider` (scraped at
-`/metrics`) and a stdout-backed `TracerProvider`. Exporter setup is deliberately
-minimal — the substance is in the middleware:
+`internal/telemetry` sets up stdout-backed `MeterProvider` and `TracerProvider`
+using OpenTelemetry's first-party stdout exporters (no third-party dependencies).
+Metrics flush to stdout periodically; traces print per span. Exporter setup is
+deliberately minimal — as the task asks — so the substance is in the middleware:
 
 - **`httpx.Metrics`** records `http.server.requests` (count),
   `http.server.request.duration` (seconds histogram) and `http.server.errors`
@@ -133,10 +134,10 @@ Then, in another shell:
 
 ```bash
 go run ./cmd/cli ask                 # chat with the assistant
-curl -s localhost:8080/metrics       # scrape OpenTelemetry metrics
 ```
 
-Request spans print to the server's stdout.
+Request spans print to the server's stdout as they happen, and the collected
+metrics are flushed to stdout periodically.
 
 ## How to test
 
@@ -170,9 +171,13 @@ Each of these has a regression test.
 
 ## Notes & decisions
 
-- **No new heavyweight dependencies** beyond what the tasks require: the weather
-  client and the new tool are standard-library only; OpenTelemetry + the
-  Prometheus exporter are pulled in for Task 5.
+- **Dependencies kept minimal**, per the challenge's "keep it simple" guidance:
+  the weather client and the new tool are standard-library only, and Task 5 uses
+  OpenTelemetry with its **first-party stdout exporters** — no Prometheus client
+  or other third-party exporter stack, which also keeps the module on Go 1.24.
+  (A Prometheus `/metrics` endpoint would be the natural next step in
+  production; it was intentionally left out here to avoid the extra dependency
+  tree.)
 - **`get_local_time`** relies on the system time-zone database (present on
   macOS/Linux). For a minimal container, add a blank import of `time/tzdata`.
 - **Commits** are one-per-task with descriptive messages, so the review can

@@ -22,7 +22,7 @@ import (
 const instrumentationScope = "github.com/acai-travel/tech-challenge"
 
 func main() {
-	// Configure OpenTelemetry (Prometheus metrics + stdout tracing).
+	// Configure OpenTelemetry (stdout metrics + tracing).
 	tel, err := telemetry.Setup()
 	if err != nil {
 		panic(err)
@@ -55,9 +55,6 @@ func main() {
 		httpx.Tracing(otel.Tracer(instrumentationScope)),
 		httpx.Recovery(),
 	)
-
-	// Expose collected metrics for scraping.
-	handler.Handle("/metrics", tel.MetricsHandler)
 
 	handler.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "Hi, my name is Clippy!")

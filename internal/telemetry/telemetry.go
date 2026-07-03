@@ -1,50 +1,49 @@
 // Package telemetry wires up the OpenTelemetry providers for the application.
 //
-// The configuration is intentionally minimal: metrics are exported via a
-// Prometheus /metrics endpoint (pull-based, scraped on demand) and traces are
-// printed to stdout. The interesting part lives in the httpx middleware, which
+// The configuration is intentionally minimal: both metrics and traces are
+// exported to stdout using OpenTelemetry's first-party stdout exporters (no
+// third-party dependencies). Metrics are flushed periodically; traces are
+// printed per span. The interesting part lives in the httpx middleware, which
 // is where individual metrics and spans are captured.
 package telemetry
 
 import (
 	"context"
 	"fmt"
-	"net/http"
+	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel"
-	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
+	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-// Telemetry holds the configured providers and the handler that exposes metrics
-// in Prometheus format.
+// metricInterval is how often collected metrics are flushed to stdout.
+const metricInterval = 30 * time.Second
+
+// Telemetry owns the configured OpenTelemetry providers.
 type Telemetry struct {
 	meterProvider  *sdkmetric.MeterProvider
 	tracerProvider *sdktrace.TracerProvider
-
-	// MetricsHandler serves collected metrics in the Prometheus text format.
-	// Mount it at /metrics.
-	MetricsHandler http.Handler
 }
 
-// Setup configures a Prometheus-backed MeterProvider and a stdout-backed
-// TracerProvider, registers them as the global OpenTelemetry providers, and
-// installs the W3C trace-context propagator. Call Shutdown on exit to flush.
+// Setup configures stdout-backed metric and trace providers, registers them as
+// the global OpenTelemetry providers, and installs the W3C trace-context
+// propagator. Call Shutdown on exit to flush.
 func Setup() (*Telemetry, error) {
-	// The Prometheus exporter is itself a metric.Reader and is scraped on
-	// demand, so no periodic reader is required.
-	promExporter, err := otelprom.New()
+	// Metrics: a periodic reader flushes the collected metrics to stdout every
+	// metricInterval (and once more on Shutdown).
+	metricExporter, err := stdoutmetric.New()
 	if err != nil {
-		return nil, fmt.Errorf("telemetry: create prometheus exporter: %w", err)
+		return nil, fmt.Errorf("telemetry: create stdout metric exporter: %w", err)
 	}
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(promExporter))
+	meterProvider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter, sdkmetric.WithInterval(metricInterval))),
+	)
 
-	// A stdout exporter keeps the demo self-contained — spans print to the
-	// console. WithSyncer flushes each span immediately so output is easy to
+	// Traces: WithSyncer flushes each span immediately so output is easy to
 	// follow (a batcher would be used in production).
 	traceExporter, err := stdouttrace.New(stdouttrace.WithPrettyPrint())
 	if err != nil {
@@ -59,11 +58,7 @@ func Setup() (*Telemetry, error) {
 		propagation.Baggage{},
 	))
 
-	return &Telemetry{
-		meterProvider:  meterProvider,
-		tracerProvider: tracerProvider,
-		MetricsHandler: promhttp.Handler(),
-	}, nil
+	return &Telemetry{meterProvider: meterProvider, tracerProvider: tracerProvider}, nil
 }
 
 // Shutdown flushes and stops the providers.
